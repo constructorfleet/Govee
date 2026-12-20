@@ -708,6 +708,13 @@ docs.
 - **Movie Feast settings**: saturation (`0x33/0x60/0x09`), sensitivity (`0xA9/0x01`),
   AI filter (`0xA9/0x10`), plus the Movie/Music/Scenes feast types and REST endpoints.
 - **HDMI metadata**: supported-resolution list and port-icon list are REST, not BLE.
+- **DreamView on/off read-back** (§4.2). The app gets the main devices from
+  `GET /bff-app/v1/feast-main-devices/main-list`. It then sends each one a `ptReal` read,
+  either `AA 54` or `AA 60 01 [01]` depending on the movie/music feast version gate.
+- **Member list on the main device** (§4.3). The member list is a `0xA3`/`0x50`
+  multi-packet write. Clearing it is `0x42` / `60 07`, and connecting or disconnecting one
+  member is `0x43` / `60 05`. Setting an RGBIC member's area slot to `0xFF` switches that
+  area off. There is no "keep this member off" flag.
 - The `tvlightv4` doc used `0xAB` for white balance/brightness/black-border; the actual
   command type is **`0xA9`** (`getCommandType() == -87`). Corrected.
 
@@ -844,6 +851,8 @@ Settings/commands:
 | Feature | Op / payload | Source |
 |---|---|---|
 | Movie Feast on/off notify | notify `0xEE/0x60`: `[0]==1`, `[1]` on/off | base `MovieFeastOnOffNotifyParse` |
+| Member list / clear / connect | `0xA3`+`0x50` list; `0x42`/`60 07` clear; `0x43`/`60 05` connect — see §4.3 | `MultiSetSubDeviceController4MovieFeast`, `MovieClearSubDeviceController`, `MovieSubDeviceController` |
+| DreamView on/off **read** | `AA 54` (movie v0), `AA 60 01 01` (movie v1), `AA 60 01` / `AA 01` (music) over `ptReal` — see §4.2 | `FeastOnHintM` |
 | Saturation | `0x33/0x60/0x09 <value>` (module frame: proType `0x33`, module `0x60`, command `0x09`) | `MovieSaturationController` |
 | Sensitivity | `0xA9/01 01 <value>` / read `01` | `MovieSensitivityController` / `VideoSensitivityController` |
 | AI filter | `0xA9/10 0F ...` / read `10` | `MovieAiFilterController` / `AiFilterController` |
@@ -872,6 +881,148 @@ Settings/commands:
 Sources: `com/govee/home/main/device/moment/net/IMomentNet.java`,
 `.../net/request/Feast*Request.java`, `com/govee/home/compose/feast/SnapshotCmdService.java`. The
 recent-app screenshot/streaming pipeline itself is not a protocol module.
+
+### 4.2 Reading DreamView on/off state
+
+The device list shows a "DreamView is on" hint, and DreamView members show as unavailable
+while it runs. The app works this out on the phone; no REST call returns it. It takes three
+steps:
+
+1. **Find the DreamView main devices (REST).**
+   `GET /bff-app/v1/feast-main-devices/main-list` →
+   `{feastMainDevices:[{sku, device, type, topic}]}` (`FeastMainDevicesWrapper` /
+   `FeastSkuDevice`). `type == 2` marks a *room music feast* device. An empty list means
+   no DreamView is set up, so the app clears all feast state.
+2. **Query each main device over IoT with a `ptReal` read.** The app sends a normal
+   `ptReal` command to the device's `topic`. The command holds one 20-byte **read** frame
+   (`0xAA` prefix), and the frame depends on the device type (table below). The reply comes
+   back as an IoT message (`IotMsgEventV2`). The app matches it to the request by
+   transaction id (`IotTransactions`). The app decodes the first matching frame in `command[]`.
+3. **Keep it current from push notifies.** While connected, the devices push
+   `0xEE 0x60 …` notifies (movie: `[0]==1`, on = `[1]==1`; music: also needs `[2]==0`). These
+   are `MovieFeastOnOffNotifyParse` and `MusicFeastOnOffNotifyParse`. A device power-off
+   event (`EventDeviceSwitchChanged`, off) also counts as DreamView off for that device.
+   Turning the device back on triggers a new query.
+
+#### Which read to send
+
+The choice is made in `FeastOnHintM.i()`:
+
+| Device kind | How the app decides | Read frame (hex, BCC last) | `ptReal` base64 | Reply → on when |
+|---|---|---|---|---|
+| Music feast, goodsType 87 | `isMusicFeast(goodsType)` && goodsType == 87 → `SwitchController` | `AA 01 00…00 AB` | `qgEAAAAAAAAAAAAAAAAAAAAAAKs=` | `AA 01 <b0> <b1>`: `b1 == 1` |
+| Music feast (others) or room-music-feast device (`type==2`) | `isMusicFeast` → `SwitchControllerV2` | `AA 60 01 00…00 CB` | `qmABAAAAAAAAAAAAAAAAAAAAAMs=` | `AA 60 01 <on>`: `on == 1` |
+| Movie feast **v1** (HDMI sync boxes / H66xx) | `movieFeastVersion == 1` → `MovieOpenControllerV2` | `AA 60 01 01 00…00 CA` | `qmABAQAAAAAAAAAAAAAAAAAAAMo=` | `AA 60 01 <on>`: `on == 1` |
+| Movie feast **v0** (everything else) | `movieFeastVersion == 0` → `MovieOpenController` | `AA 54 00…00 FE` | `qlQAAAAAAAAAAAAAAAAAAAAAAP4=` | `AA 54 <on>`: `on == 1` |
+
+The parser (`FeastOnHintM.j`) receives the 17 bytes after the 2-byte header (`validBytes`).
+It reads `validBytes[1]` for music feasts and movie v1, and `validBytes[0]` for movie v0.
+For the `AA 60 …` frames, `validBytes[0]` is the `0x01` sub-command, so the state byte is
+the 4th byte of the frame. For `AA 54` it is the 3rd byte.
+
+Gate details:
+
+- `isMusicFeast(goodsType)` is `LightEcosystemCapabilityCenter.g0` → server capability
+  `musicFeast.support`. The fallback is the hard-coded goodsType set in
+  `LegacyEcosystemCapabilityProvider.f57040b` (87, 41, 52, 51, 96, 119, 97, 123, 23, 30, 69,
+  137, 182, …).
+- `movieFeastVersion(goodsType, pactType, pactCode)` is `LightEcosystemCapabilityCenter.N` →
+  server capability `movieFeast.version`. The fallback is `LegacyEcosystemCapabilityProvider.d`:
+  **1** for goodsType 120 with pact (1, 2), or for goodsType ∈ {138, 142, 192, 191, 336, 203,
+  243, 253, 273, 327, 360} (`base2light.Constant.f42915w0`, the HDMI box / H660x / H6099
+  family in §7.1). Every other device gets **0**.
+- Music-box products (`GoodsType.isMusicBoxProduct`) are never polled. Their state arrives
+  through the in-app `FEAST_ON_MUSIC_BOX_CHANGE` event.
+- The app limits polling to once every 5 s, unless a fresh `main-list` response forces a
+  poll. It only polls when IoT is connected.
+
+Sending the matching write frame (`0x33` prefix, same opcode) turns DreamView on or off.
+For example, `MovieOpenController(open)` writes `33 54 <open>` and `MovieOpenControllerV2(open)`
+writes `33 60 01 <open> 01`.
+
+Sources: `com/govee/home/main/device/hint/FeastOnHintM.java`,
+`com/govee/home/main/api/{DeviceTabApi,FeastMainDevicesWrapper,FeastSkuDevice}.java`,
+`com/govee/home/main/device/moment/Constant.java` (`movieFeastVersion`, `isMusicFeast`),
+`base2light/capability/ecosystem/{LightEcosystemCapabilityCenter,LegacyEcosystemCapabilityProvider}.java`,
+`base2light/ble/controller/{MovieOpenController,MovieOpenControllerV2,SwitchController,SwitchControllerV2,AbsSingleFeastController,AbsSingleModuleController}.java`.
+
+### 4.3 Movie Feast member list (sub-devices) and per-area exclusion
+
+The app stores the DreamView members in the cloud and also sends them over BLE to the
+**main device** (the camera or HDMI box). From then on, the main device drives the members
+itself, so the BLE list is the one that matters at runtime.
+
+#### Opcodes on the main device
+
+| Operation | v0 (`movieFeastVersion == 0`) | v1 (`movieFeastVersion == 1`) | Notes |
+|---|---|---|---|
+| Set member list | multi-packet `0xA3`, cmdType `0x50` | same (`…V2` class, same bytes) | Payload below. `MultiSetSubDeviceController4MovieFeast[V2]` |
+| Clear member list | `33 42 FF` (or `33 42 <idx>`) | `33 60 07 FF` (or `<idx>`) | `MovieClearSubDeviceController`. `FF` clears all. The app only sends `FF`, when the list is empty. |
+| Connect / disconnect one member | `33 43 <idx> <connect 0/1>` | `33 60 05 <idx> <connect 0/1>` | `MovieSubDeviceController(connect, idx)`. `idx` is the member's position in the list. |
+| Read member connection state | `AA 43` → `[0..9]` | `AA 60 05` → `[0..9]` | One byte per member slot (up to 10). 0 = disconnected, otherwise connected. |
+
+The list write uses the `p() == 1` multi-packet framing (`makeSendBytesV1`). That is a start
+packet `A3 00 01 <total> 50 <first chunk>`, then `A3 <index> <chunk>` packets, then a final
+`A3 FF <last chunk>`. `split_pact_h6061.md` has the byte-level detail. The main device
+acknowledges the write with status byte `[2] == 0` (`AbsMultipleControllerV1.j`).
+
+#### Member-list payload (`Constant.makeSubDeviceBytes`)
+
+```
+<count>  <record 1> <record 2> …
+```
+
+Each record is built by `Area4Device.i()`:
+
+| Field | Size | Meaning |
+|---|---|---|
+| `isRgbic` | 1 | 1 if the member has more than one area (`areaNum > 1`), else 0 |
+| `addrFlag` | 1 | 0 = a BLE MAC follows, 1 = a BLE name follows (sent only when the MAC is unknown) |
+| `cmdVer` | 1 | member's feast protocol version (`cmdVer` from the REST sub-device list) |
+| address | 6, or 1 + n | MAC in **reversed** byte order, or `<nameLen> <name ASCII>` |
+| `areaNum` | 1 | number of areas (1 for plain RGB devices) |
+| area slots | `areaNum` (RGBIC) or 1 (RGB) | screen zone each area follows, or `0xFF` |
+
+Area slot values:
+
+- The app stores zones as `areaConfigs` and converts them with `Constant.getIndex4Portocol`.
+  Stored values 1–10 and 11–20 both become zone **1–10** on the wire. Any other value
+  becomes 0.
+- **`0xFF` means the area is switched off.** The app sends it when that area's
+  `switchConfigs[i] == 0` (the per-area toggle in `AcAreaSet4Feast`). This is only possible
+  for RGBIC members, and only when `switchConfigs` has the same length as `areaConfigs`.
+- An RGB (single-area) member always gets exactly one zone. Its record has **no off value**.
+
+The same `areaConfigs` and `switchConfigs` arrays are saved to the cloud with
+`POST /appsku/v1/moment/feasts/region`, one `deviceAreaConfigs[]` entry per member
+(§4.1). They come back in `switchConfigs` on the feast detail and sub-device responses
+(`FeastDetailResponse`, `FeastSubDeviceResponse`). Cube products use
+`FeastCubeRegionRequest` with a 6-slot `switchConfigs`.
+
+#### Keeping a device dark while DreamView is on
+
+DreamView has no "member that stays off" setting:
+
+- An **RGBIC member** can be listed with every area slot set to `0xFF`. The app's own code
+  only switches off some areas. The code does not show whether the main device turns
+  `0xFF` areas off or simply leaves them alone, so test this on hardware before relying on it.
+- An **RGB member** can't be excluded this way. Any device in the list is driven.
+- **Disconnecting a member** (`0x43` / `60 05`) stops syncing it, but the light keeps its
+  last state.
+
+The approach that works on every device is to leave those lights **out** of DreamView.
+Watch the DreamView state (§4.2 read or the `0xEE 0x60` notify) and send them a normal
+power-off (`33 01 00`, directly over BLE or wrapped in `ptReal`) when it turns on.
+
+Sources: `home/main/device/moment/Constant.java` (`makeSubDeviceBytes`, `getIndex4Portocol`,
+`changeDeviceData2AreaData`, `changeSubDevice2AreaData`),
+`home/main/device/moment/moviefeast/Area4Device.java` (`i()`),
+`home/main/device/moment/moviefeast/AcAreaSet4Feast.java`,
+`home/main/device/moment/moviefeast/ble/{Ble,BleV2}.java`,
+`home/main/device/moment/moviefeast/ble/controller{,V2}/{MovieClearSubDeviceController,MovieSubDeviceController}.java`,
+`home/main/device/moment/moviefeast/ble/controllerV2/MultiSetSubDeviceController4MovieFeastV2.java`,
+`base2light/ble/controller/{MultiSetSubDeviceController4MovieFeast,AbsMultipleControllerV1}.java`,
+`home/main/device/moment/net/request/{FeastRegionRequest,FeastCubeRegionRequest}.java`.
 
 ## 5. Corrections applied to earlier split docs
 
